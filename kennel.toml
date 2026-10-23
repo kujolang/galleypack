@@ -1,0 +1,24 @@
+[package]
+name = "galleypack"
+version = "0.2.0"
+description = "Kujo-native versioned editorial packages, checksums, freeze, and drift verification"
+license = "MIT"
+authors = ["Kujolang <contact@kujolang.ai>"]
+repository = "https://github.com/kujolang/galleypack"
+documentation = "https://github.com/kujolang/galleypack#readme"
+readme = "README.md"
+
+[package.exports]
+cli = "galleypack.kujo"
+
+[kujo]
+minimum_version = "1.5.0"
+entry = "galleypack.kujo"
+sources = ["."]
+includes = ["README.md", "LICENSE", "CHANGELOG.md", "SECURITY.md", "VERSION", "kujo.toml", "bin", "docs", "examples", "fixtures", "schemas", "scripts", "tests"]
+excludes = [".git", ".galleypack", ".kennel_tmp", "kennel_packages", "node_modules", "target", "dist", "build", "output", "__pycache__", ".runtime", ".loop-engineering"]
+
+[dependencies]
+
+[scripts]
+verify = "bash scripts/validate.sh"
