@@ -41,8 +41,30 @@ record["payload"] = {"note":substring(text, 0, 200000)}
 for index in range(20) { record["id"] = "relationship-big-" + to_string(100 + index); write_file(root + "/records/" + record["id"] + ".json", to_json(record), true) }
 page := list_records(root, "", "", 1000)
 assert(page["truncated"] && len(page["records"]) == 10, "page byte budget")
+nonmatches := list_records(root,"absent-kind","",1000)
+assert(nonmatches["truncated"] && nonmatches["scanned"] == 10 && len(nonmatches["records"]) == 0,"page byte budget includes filtered-out record reads")
+continued := list_records(root,"absent-kind",nonmatches["next_after"],1000)
+assert(!continued["truncated"] && continued["scanned"] == 10,"byte-limited filtered page resumes at unconsumed record")
 config := root + "/config.json"; write_file(config, "{\"state\":42}", true)
 assert(!dispatch("report", opts(["--config",config]))["ok"], "invalid config shape fails structurally")
 assert(!dispatch("unrecognized", opts(["--state",root,"--actor","tester"]))["ok"], "direct dispatch cannot persist unknown commands")
+artifact_state := root + "/attachments"
+assert(initialize(artifact_state,{"tool":"galleypack","contract_version":"1.0.0"})["ok"],"artifact budget state")
+for index in range(5) {
+    artifact := root + "/sparse-" + to_string(index)
+    sized := spawn_process(["dd","if=/dev/zero","of=" + artifact,"bs=1","count=0","seek=67108864"],{"timeout_ms":5000,"max_output_bytes":4096})
+    assert(sized.exitcode == 0,"sparse fixture byte capacity")
+    id := "artifact-budget-" + to_string(index)
+    created := dispatch("add",opts(["--state",artifact_state,"--id",id,"--path",artifact,"--input","fixtures/core.json","--actor","tester"]))
+    assert(created["ok"] && created["value"]["record"]["artifact"]["bytes"] == 67108864,"exact artifact bound")
+}
+larger := dispatch("validate",opts(["--state",artifact_state]))
+assert(!larger["ok"] && larger["code"] == "inspection_incomplete","whole-state validation enforces cumulative artifact budget")
+assert(larger["value"]["checked"] == 4 && larger["value"]["next_after"] == "artifact-budget-3","hash budget receipt stops before fifth artifact")
+assert(dispatch("validate",opts(["--state",artifact_state,"--id","artifact-budget-4"]))["ok"],"remaining record validates by ID")
+broken_state := root + "/broken-state"
+create_dir(broken_state)
+write_file(broken_state + "/metadata.json","{",true)
+assert(!dispatch("doctor",opts(["--state",broken_state]))["value"]["healthy"],"doctor validates metadata before certifying state")
 cleanup(root)
-print("16 bounds and compatibility assertions passed")
+print("Bounds and compatibility assertions passed")

@@ -21,6 +21,20 @@ unsafe := cli(["export","--state",root + "/absent","--output",link,"--force","--
 assert(unsafe.exitcode == 1 && parse_json(unsafe.stdout)["error_code"] == "unsafe_output", "force cannot replace dangling symlink")
 failed := cli(["export","--state",root + "/absent","--output",root + "/missing/out.json","--json"])
 assert(failed.exitcode == 1 && parse_json(failed.stdout)["error_code"] == "write_failed", "write failure preserves envelope")
+managed := root + "/managed"
+assert(cli(["init","--state",managed,"--json"]).exitcode == 0,"managed export fixture state")
+for reserved in ["metadata.json","records/example.json","history/example.json","locks/example.lock","transactions/example.json","writer-locks/example.lock"] {
+    planned := cli(["export","--state",managed,"--output",managed + "/" + reserved,"--dry-run","--force","--json"])
+    assert(planned.exitcode == 1 && parse_json(planned.stdout)["error_code"] == "unsafe_output","reserved state destination is unavailable to export")
+}
+alias_path := root + "/state-alias"
+assert(spawn_process(["ln","-s",managed,alias_path],{"timeout_ms":5000,"max_output_bytes":4096}).exitcode == 0,"state alias fixture")
+aliased := cli(["export","--state",managed,"--output",alias_path + "/history/example.json","--dry-run","--force","--json"])
+assert(aliased.exitcode == 1 && parse_json(aliased.stdout)["error_code"] == "unsafe_output","alias resolves to the reserved destination")
+ordinary := root + "/ordinary-report.json"
+write_file(ordinary,"prior receipt",true)
+replaced := cli(["export","--state",managed,"--output",ordinary,"--force","--json"])
+assert(replaced.exitcode == 0 && parse_json(read_file(ordinary))["ok"],"explicit external replacement remains supported")
 launcher := spawn_process(["./bin/galleypack","--version","--json"], {"env":{"KUJO_BIN":runtime},"timeout_ms":10000,"max_output_bytes":4096})
 assert(launcher.exitcode == 0 && parse_json(launcher.stdout)["ok"], "launcher honors explicit runtime")
 recovery := cli(["recover","--state",root + "/absent","--dry-run","--json"])
@@ -28,4 +42,4 @@ assert(recovery.exitcode == 0 && parse_json(recovery.stdout)["data"]["dry_run"] 
 invalid_recovery := cli(["recover","--state",root + "/absent","--id","../bad","--json"])
 assert(invalid_recovery.exitcode == 1 && parse_json(invalid_recovery.stdout)["error_code"] == "unsafe_id","recovery rejects unsafe IDs")
 cleanup(root)
-print("13 CLI contract assertions passed")
+print("CLI contract assertions passed")

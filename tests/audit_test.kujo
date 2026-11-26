@@ -31,6 +31,10 @@ check(!streaming_tree_hash(root + "/tree", ["link/file"], 10)["ok"], "tree hashi
 trailing := materialize_review_package({"entries":[{"path":"file", "content":"ok"}]}, root + "/trailing/")
 check(trailing["ok"] && path_is_file(root + "/trailing/file"), "trailing output separator remains supported")
 
+mut oversized_name := "é"
+for index in range(7) { oversized_name = oversized_name + oversized_name }
+unrepresentable := materialize_review_package({"entries":[{"path":"included","content":"valid"},{"path":oversized_name,"content":"invalid"}]}, root + "/too-long")
+check(!unrepresentable["ok"] && !file_exists(root + "/too-long"),"portable byte limits reject an unrepresentable manifest before writes")
 cleanup(root)
 print(to_string(passed) + " passed; " + to_string(failed) + " failed")
 if failed > 0 { exit(1) }

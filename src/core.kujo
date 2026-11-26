@@ -2,7 +2,7 @@ from src.args import parse_args
 from src.common import get, has, canonical_json, parse_object, safe_id, valid_timestamp, find_sensitive_key, bounded_int, envelope, utf8_size, is_symlink
 from src.profile import profile
 from src.domain import record_type, id_prefix, validate_command
-from src.storage import initialize, save_new, load_record, list_records, validate_state_path, inspect_state, recover, verify_history
+from src.storage import initialize, save_new, load_record, list_records, validate_state_path, inspect_state, recover, verify_history_digest, records_for_validation, valid_cursor
 
 func flag(parsed, name, fallback) {
     if has_key(parsed["flags"], name) == 1 { return parsed["flags"][name] }
@@ -27,7 +27,7 @@ func load_config(path) {
     if path == "" { return {"ok": true, "value": {}} }
     if !path_is_file(path) || is_symlink(path) { return {"ok": false, "code": "config_not_found", "error": "config must be a regular file"} }
     if file_size(path) > 65536 { return {"ok": false, "code": "config_too_large", "error": "config exceeds 64 KiB"} }
-    config_result := parse_object(read_file(path), "config"); if !config_result["ok"] { return config_result }
+    config_result := parse_object(read_file_beneath(dirname(path),basename(path),65536), "config"); if !config_result["ok"] { return config_result }
     for key in keys(config_result["value"]) { if !has(["state", "actor", "limit"], key) { return {"ok": false, "code": "unknown_config_key", "error": "unknown config key: " + key} } }
     config := config_result["value"]
     if has_key(config, "state") == 1 && (type(config["state"]) != "string" || trim(config["state"]) == "") { return {"ok": false, "code": "invalid_config", "error": "config state must be a nonempty string"} }
@@ -50,7 +50,7 @@ func read_payload(parsed) {
     if path == "" { return {"ok": true, "value": {"schema_version": "1.0.0"}} }
     if !path_is_file(path) || is_symlink(path) { return {"ok": false, "code": "input_not_found", "error": "input must be a regular file"} }
     if file_size(path) > 1048576 { return {"ok": false, "code": "input_too_large", "error": "input exceeds 1 MiB"} }
-    parsed_payload := parse_object(read_file(path), "input"); if !parsed_payload["ok"] { return parsed_payload }
+    parsed_payload := parse_object(read_file_beneath(dirname(path),basename(path),1048576), "input"); if !parsed_payload["ok"] { return parsed_payload }
     payload := parsed_payload["value"]
     schema := get(payload, "schema_version", "1.0.0")
     if type(schema) != "string" || !starts_with(schema, "1.") { return {"ok": false, "code": "incompatible_schema", "error": "input schema major must be 1"} }
@@ -59,12 +59,17 @@ func read_payload(parsed) {
     return {"ok": true, "value": payload}
 }
 
+MAX_ARTIFACT_BYTES := 67108864
+MAX_VALIDATION_ARTIFACT_BYTES := 268435456
+
 func artifact_metadata(path) {
     if path == "" { return {"ok": true, "value": null} }
     if !path_is_file(path) || is_symlink(path) { return {"ok": false, "code": "unsafe_artifact", "error": "artifact must be a regular non-symlink file"} }
-    bytes := file_size(path)
-    if bytes > 67108864 { return {"ok": false, "code": "artifact_too_large", "error": "artifact exceeds 64 MiB"} }
-    return {"ok": true, "value": {"path": path, "sha256": sha256_file(path), "bytes": bytes}}
+    if file_size(path) > MAX_ARTIFACT_BYTES { return {"ok": false, "code": "artifact_too_large", "error": "artifact exceeds 64 MiB"} }
+    try {
+        digest := sha256_file_beneath(dirname(path),basename(path),MAX_ARTIFACT_BYTES)
+        return {"ok":true,"value":{"path":path,"sha256":digest["sha256"],"bytes":digest["bytes"]}}
+    } except error { return {"ok":false,"code":"unsafe_artifact","error":"artifact could not be read within its file limit"} }
 }
 
 func create_record(command, parsed, config, p) {
@@ -105,28 +110,83 @@ func validate_record(record, p) {
     if !has(p["commands"], record["command"]) || record["record_type"] != record_type(record["command"]) { return {"ok": false, "code": "invalid_record", "error": "record command or type is invalid"} }
     if !safe_id(record["id"]) || !valid_timestamp(record["created_at"]) || type(record["actor"]) != "string" || trim(record["actor"]) == "" || len(record["actor"]) > 256 || !regex_match(record["actor"], "^[^\\x00-\\x1F\\x7F]+$") { return {"ok": false, "code": "invalid_record", "error": "record id, actor, or timestamp is invalid"} }
     if type(record["payload"]) != "dict" || type(record["provenance"]) != "array" { return {"ok": false, "code": "invalid_record", "error": "payload/provenance shape is invalid"} }
+    if find_sensitive_key(record["payload"],"") != "" { return {"ok":false,"code":"secret_rejected","error":"stored payload contains a sensitive field"} }
     artifact := get(record, "artifact", null)
     if type(artifact) != "null" && type(artifact) != "dict" { return {"ok": false, "code": "invalid_record", "error": "artifact must be an object"} }
-    if type(artifact) == "dict" {
-        path := get(artifact, "path", "")
-        if type(path) != "string" || path == "" || !path_is_file(path) || is_symlink(path) { return {"ok": false, "code": "artifact_missing", "error": "bound artifact is missing or unsafe"} }
-        if file_size(path) > 67108864 || get(artifact, "bytes", -1) != file_size(path) { return {"ok": false, "code": "artifact_size_drift", "error": "bound artifact size is invalid or has drifted"} }
-        if sha256_file(path) != get(artifact, "sha256", "") { return {"ok": false, "code": "checksum_drift", "error": "bound artifact checksum drift detected"} }
-    }
     error := validate_command(record["command"], record["payload"], get(record, "artifact", null))
     if error != "" { return {"ok": false, "code": "domain_validation", "error": error} }
     return {"ok": true}
 }
 
-func export_result(value, parsed, p) {
+func validate_stored_record(state, record, checksum, p, budget) {
+    checked := validate_record(record,p)
+    if !checked["ok"] { return checked }
+    history := verify_history_digest(state,record,checksum)
+    if !history["ok"] { return history }
+    artifact := get(record,"artifact",null)
+    if type(artifact) == "null" { return {"ok":true,"budget":budget} }
+    path := get(artifact,"path","")
+    if type(path) != "string" || path == "" || !path_is_file(path) || is_symlink(path) {
+        return {"ok":false,"code":"artifact_missing","error":"bound artifact is missing or unsafe"}
+    }
+    size := file_size(path)
+    if size > MAX_ARTIFACT_BYTES || get(artifact,"bytes",-1) != size {
+        return {"ok":false,"code":"artifact_size_drift","error":"bound artifact size is invalid or has drifted"}
+    }
+    digests := budget["digests"]
+    observed := get(digests,path,null)
+    if type(observed) == "null" || observed["bytes"] != size {
+        remaining := budget["maximum"] - budget["used"]
+        if size > remaining {
+            return {"ok":false,"code":"validation_incomplete","error":"bound artifacts exceed the whole-state hash budget"}
+        }
+        try {
+            // The held file determines both the byte count and digest.
+            observed = sha256_file_beneath(dirname(path),basename(path),to_int(max(1,size)))
+        } except error {
+            budget["used"] = budget["used"] + size
+            return {"ok":false,"code":"artifact_read_failed","error":"bound artifact could not be read within the hash budget","budget":budget}
+        }
+        // A growing file may have been read successfully within the byte limit.
+        // Account for all its bytes before reporting drift or checking another.
+        budget["used"] = budget["used"] + observed["bytes"]
+        if observed["bytes"] > remaining { return {"ok":false,"code":"validation_incomplete","error":"bound artifacts exceed the whole-state hash budget","budget":budget} }
+        digests[path] = observed
+        budget["digests"] = digests
+    }
+    if observed["bytes"] != size { return {"ok":false,"code":"artifact_size_drift","error":"bound artifact size changed while verifying it","budget":budget} }
+    if observed["sha256"] != get(artifact,"sha256","") { return {"ok":false,"code":"checksum_drift","error":"bound artifact checksum drift detected","budget":budget} }
+    return {"ok":true,"budget":budget}
+}
+
+func export_result(value, parsed, p, state) {
     output := flag(parsed, "output", "")
-    if output != "" && is_symlink(output) { return {"ok": false, "code": "unsafe_output", "error": "output symlinks are not allowed"} }
-    if output != "" && file_exists(output) && flag(parsed, "force", false) != true { return {"ok": false, "code": "output_exists", "error": "output exists; use --force only for intentional safe replacement"} }
+    if output == "" { return {"ok": true, "value": value} }
+    // Resolve parent aliases before comparing immutable destinations.
+    mut parent := ""
+    try { parent = path_absolute(dirname(output)) } except error {
+        return {"ok":false,"code":"write_failed","error":"could not resolve output parent"}
+    }
+    if path_is_dir(state) {
+        destination := join_path(parent,basename(output))
+        comparable := lower(replace_str(destination,"\\","/"))
+        state_root := lower(replace_str(path_absolute(state),"\\","/"))
+        if comparable == state_root || comparable == replace_str(join_path(state_root,"metadata.json"),"\\","/") {
+            return {"ok":false,"code":"unsafe_output","error":"exports cannot replace managed state"}
+        }
+        for name in ["records","history","locks","transactions","writer-locks"] {
+            reserved := replace_str(join_path(state_root,name),"\\","/")
+            if comparable == reserved || starts_with(comparable,reserved + "/") {
+                return {"ok":false,"code":"unsafe_output","error":"exports cannot write inside managed state"}
+            }
+        }
+    }
+    if is_symlink(output) { return {"ok": false, "code": "unsafe_output", "error": "output symlinks are not allowed"} }
+    if file_exists(output) && flag(parsed, "force", false) != true { return {"ok": false, "code": "output_exists", "error": "output exists; use --force only for intentional safe replacement"} }
     rendered := to_json_pretty(envelope(true, value, null, null, p["version"], p["contract_version"])) + "\n"
     if utf8_size(rendered) > 8388608 { return {"ok": false, "code": "output_too_large", "error": "output exceeds 8 MiB"} }
-    if output == "" { return {"ok": true, "value": value} }
     if flag(parsed, "dry-run", false) { return {"ok": true, "value": {"dry_run": true, "output": output, "bytes": utf8_size(rendered), "sha256": sha256(rendered)}} }
-    try { write_file_atomic(output, rendered, flag(parsed, "force", false)) } except error { return {"ok": false, "code": "write_failed", "error": "atomic export write failed"} }
+    try { write_file_atomic_beneath(parent, basename(output), rendered, flag(parsed, "force", false)) } except error { return {"ok": false, "code": "write_failed", "error": "atomic export write failed"} }
     return {"ok": true, "value": {"output": output, "bytes": utf8_size(rendered), "sha256": sha256(rendered)}}
 }
 
@@ -147,16 +207,18 @@ export func dispatch(command, parsed) {
     }
     if command == "version" { return {"ok": true, "value": {"tool": p["slug"], "version": p["version"], "contract_version": p["contract_version"], "supported_record_versions": get(p, "record_versions", [p["version"]]), "minimum_kujo": "1.5.0", "minimum_kujo_revision":"cc2d7dbb59a8dc05f00d629e100932f56f4062f6"}} }
     if command == "doctor" {
-        state_error := validate_state_path(state); listing := {"records": [], "warnings": [], "truncated": false}
-        if state_error == "" { listing = list_records(state, "", "", 1000) }
+        state_status := inspect_state(state,{"tool":p["slug"],"contract_version":p["contract_version"]})
+        state_error := get(state_status,"error","")
+        listing := {"records":[],"warnings":[],"truncated":false}
+        if state_status["ok"] { listing = records_for_validation(state) }
         for record in listing["records"] {
-            history := verify_history(state,record)
+            history := verify_history_digest(state,record,listing["checksums"][record["id"]])
             if !history["ok"] { listing["warnings"] = push(listing["warnings"],{"id":record["id"],"code":history["code"],"error":history["error"]}) }
         }
         healthy := state_error == "" && len(listing["warnings"]) == 0 && !listing["truncated"]
         mut code := null; mut error := null
         if listing["truncated"] { code = "inspection_incomplete"; error = "state exceeds inspection bounds; inspect paginated records" }
-        if state_error != "" { code = "unsafe_state"; error = state_error }
+        if state_error != "" { code = state_status["code"]; error = state_error }
         if state_error == "" && len(listing["warnings"]) > 0 { code = "corrupt_state"; error = "one or more records are unreadable" }
         return {"ok": healthy, "code": code, "error": error, "value": {"healthy": healthy, "tool": p["slug"], "version": p["version"], "minimum_kujo": "1.5.0", "minimum_kujo_revision":"cc2d7dbb59a8dc05f00d629e100932f56f4062f6", "state": state, "record_count": len(listing["records"]), "truncated": listing["truncated"], "next_after": get(listing, "next_after", ""), "corrupt_records": listing["warnings"], "limits": {"input_bytes": 1048576, "record_bytes": 1048576, "artifact_bytes": 67108864, "list_records": 1000}, "limitations": p["limitations"]}}
     }
@@ -167,7 +229,7 @@ export func dispatch(command, parsed) {
     if has(p["list_commands"], command) {
         limit_result := bounded_int(setting(parsed, config, "limit", 100), 100, 1, 1000); if !limit_result["ok"] { return limit_result }
         kind := flag(parsed, "type", get(p["list_kinds"], command, ""))
-        after := flag(parsed, "after", ""); if type(after) != "string" || len(after) > 255 || contains(after, "/") == 1 { return {"ok": false, "code": "unsafe_cursor", "error": "pagination cursor must be a record filename stem"} }
+        after := flag(parsed, "after", ""); if !valid_cursor(after) { return {"ok": false, "code": "unsafe_cursor", "error": "pagination cursor must be a record filename stem"} }
         listing := list_records(state, kind, after, limit_result["value"])
         if len(listing["warnings"]) > 0 && listing["warnings"][0]["code"] == "unsafe_state" { return {"ok": false, "code": "unsafe_state", "error": listing["warnings"][0]["error"]} }
         return {"ok": true, "value": listing}
@@ -182,21 +244,44 @@ export func dispatch(command, parsed) {
     }
     if has(p["validate_commands"], command) {
         id := flag(parsed, "id", "")
-        if id != "" { loaded := load_record(state, id); if !loaded["ok"] { return loaded }; checked := validate_record(loaded["value"], p); if !checked["ok"] { return checked }; history := verify_history(state,loaded["value"]); if !history["ok"] { return history }; return {"ok": true, "value": {"valid": true, "id": id, "checksum": loaded["checksum"]}} }
-        listing := list_records(state, "", "", 1000); mut invalid := []
-        for record in listing["records"] { checked := validate_record(record, p); if checked["ok"] { checked = verify_history(state,record) }; if !checked["ok"] { invalid = push(invalid, {"id": record["id"], "code": checked["code"], "error": checked["error"]}) } }
+        state_status := inspect_state(state,{"tool":p["slug"],"contract_version":p["contract_version"]})
+        if !state_status["ok"] { return state_status }
+        budget := {"used":0,"maximum":MAX_VALIDATION_ARTIFACT_BYTES,"digests":{}}
+        if id != "" {
+            loaded := load_record(state,id); if !loaded["ok"] { return loaded }
+            budget["maximum"] = MAX_ARTIFACT_BYTES
+            checked := validate_stored_record(state,loaded["value"],loaded["checksum"],p,budget)
+            if !checked["ok"] {
+                return {"ok":false,"code":checked["code"],"error":checked["error"]}
+            }
+            return {"ok":true,"value":{"valid":true,"id":id,"checksum":loaded["checksum"]}}
+        }
+        listing := records_for_validation(state)
+        mut invalid := []; mut inspected := 0; mut hash_incomplete := false; mut validated_after := ""
+        for record in listing["records"] {
+            checked := validate_stored_record(state,record,listing["checksums"][record["id"]],p,budget)
+            if has_key(checked,"budget") { budget = checked["budget"] }
+            if !checked["ok"] {
+                invalid = push(invalid,{"id":record["id"],"code":checked["code"],"error":checked["error"]})
+                if checked["code"] == "validation_incomplete" { hash_incomplete = true; break }
+            }
+            inspected = inspected + 1
+            validated_after = record["id"]
+        }
         valid := len(invalid) == 0 && len(listing["warnings"]) == 0 && !listing["truncated"]
         mut code := null; mut error := null
         if !valid { code = "validation_failed"; error = "one or more records failed validation" }
-        if listing["truncated"] { code = "inspection_incomplete"; error = "state exceeds validation bounds; validate remaining records by id" }
-        return {"ok": valid, "code": code, "error": error, "value": {"valid": valid, "checked": len(listing["records"]), "invalid": invalid, "storage_warnings": listing["warnings"], "truncated": listing["truncated"], "next_after": get(listing, "next_after", "")}}
+        if listing["truncated"] || hash_incomplete { code = "inspection_incomplete"; error = "state exceeds validation bounds; validate remaining records by id" }
+        next_after := get(listing,"next_after","")
+        if hash_incomplete { next_after = validated_after }
+        return {"ok": valid, "code": code, "error": error, "value": {"valid": valid, "checked": inspected, "invalid": invalid, "storage_warnings": listing["warnings"], "truncated": (listing["truncated"] || hash_incomplete), "next_after": next_after}}
     }
     if has(p["export_commands"], command) {
         limit_result := bounded_int(setting(parsed, config, "limit", 1000), 1000, 1, 1000); if !limit_result["ok"] { return limit_result }
-        after := flag(parsed, "after", ""); if type(after) != "string" || len(after) > 255 || contains(after, "/") == 1 { return {"ok": false, "code": "unsafe_cursor", "error": "pagination cursor must be a record filename stem"} }
+        after := flag(parsed, "after", ""); if !valid_cursor(after) { return {"ok": false, "code": "unsafe_cursor", "error": "pagination cursor must be a record filename stem"} }
         listing := list_records(state, flag(parsed, "type", ""), after, limit_result["value"])
         if len(listing["warnings"]) > 0 && listing["warnings"][0]["code"] == "unsafe_state" { return {"ok": false, "code": "unsafe_state", "error": listing["warnings"][0]["error"]} }
-        return export_result({"schema_version": "1.0.0", "tool": p["slug"], "records": listing["records"], "warnings": listing["warnings"], "truncated": listing["truncated"], "next_after": get(listing, "next_after", "")}, parsed, p)
+        return export_result({"schema_version": "1.0.0", "tool": p["slug"], "records": listing["records"], "warnings": listing["warnings"], "truncated": listing["truncated"], "next_after": get(listing, "next_after", "")}, parsed, p, state)
     }
     return create_record(command, parsed, config, p)
 }

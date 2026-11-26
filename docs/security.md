@@ -15,12 +15,15 @@ CWD; use absolute artifact paths when validating from different directories.
 
 Inputs and stored records are limited to 1 MiB **UTF-8 bytes**, core artifacts to
 64 MiB, and rendered exports to 8 MiB. Listing parses at most 1,000 candidate
-records and retains at most 4 MiB of source record text per page. Continue with
+records and reads at most 4 MiB of source record text per page, including filtered
+and malformed records. Continue with
 `next_after` while `truncated` is true. Native directory paging retains at most
 1,001 candidate filenames instead of allocating/sorting the entire directory.
 It still scans the directory (O(N) work per page); pages are not filesystem snapshots.
 `doctor` and whole-state `validate` never certify a truncated inspection and check
-creation events against exact record bytes.
+creation events against the digest of the exact record bytes already inspected.
+Whole-state validation hashes up to 256 MiB across distinct artifact paths and
+reuses matching path receipts within one run.
 
 A durable transaction intent precedes immutable record and history publication.
 Publication receipts must confirm file identity and directory synchronization.
@@ -40,8 +43,9 @@ atomic hard-link publication. Unsupported sync or publication fails explicitly.
 SIGKILL recovery is tested; hardware power interruption is not emulated. This is
 not protection against arbitrary disk corruption or operator state tampering.
 
-`--force` authorizes explicit export replacement or removal of legacy record locks
-during recovery; it never authorizes record/event replacement or symlink traversal.
+`--force` authorizes export replacement at a separate destination or removal of
+legacy record locks during recovery. Exports reserve the managed metadata,
+record, history, lock, and transaction paths, including resolved aliases.
 JSON payload secret-shaped keys are
 rejected; this is not a content DLP scanner. Do not put secrets in artifact text,
 metadata, actor fields or optional adapter receipts. HMAC keys are caller-owned

@@ -29,12 +29,14 @@ never treated as a path.
 The native directory heap retains at most 1,001 names; enumeration remains O(N).
 Directory entries must have UTF-8 names; native enumeration errors fail explicitly.
 Each page parses up to 1,000 candidates, returns up to the requested record limit,
-and retains at most 4 MiB of source record text. A full page may conservatively
+and reads at most 4 MiB of source record text. A full page may conservatively
 report truncation if more candidates remain, even when they do not match a filter.
-Invalid filenames are warnings and can be passed back as continuation cursors.
+Invalid filenames are warnings. Pass back the returned cursor unchanged,
+including the opaque cursor for an empty filename stem.
 Whole-state `validate` and `doctor` never certify a truncated inspection: they exit
 1 with `inspection_incomplete`. For larger states, paginate `report` and validate
-each returned ID; preserve and review all warnings.
+each returned ID. Whole-state validation also stops at 256 MiB of distinct
+artifact reads. Preserve and review all warnings.
 
 UTF-8 byte limits: config/metadata 64 KiB, input/record 1 MiB, core artifact 64 MiB,
 rendered export 8 MiB. A page is not silently discarded to fit a rendered export:
@@ -54,7 +56,8 @@ Import `src.hardening` directly; these functions are not CLI subcommands:
 
 - `materialize_review_package(manifest, output_root)`: 1..1,000 entries, 1 MiB per
   UTF-8 content string, 64 MiB total. Paths must be distinct safe relative paths
-  without file/directory collisions. Invalid input creates no output tree.
+  without file/directory collisions. The path limit is 4,096 UTF-8 bytes and
+  each component is limited to 255 bytes. Invalid input creates no output tree.
   Input order remains significant to the returned tree digest.
 - `checksum_manifest(entries, signing_key)`: 1..10,000 unique checksum entries;
   preserves entry order in canonical JSON. Empty string requests unsigned SHA-256;

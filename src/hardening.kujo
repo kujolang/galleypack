@@ -1,8 +1,13 @@
 from src.common import get, has, canonical_json, find_sensitive_key, utf8_size, is_symlink
 
 func safe_relative(path) {
-    if type(path) != "string" || trim(path) == "" || starts_with(path, "/") || contains(path, "\\") || regex_match(path, "[\\x00-\\x1F\\x7F]") { return false }
-    for part in split(path, "/") { if part == "" || part == "." || part == ".." { return false } }
+    if type(path) != "string" || trim(path) == "" || starts_with(path, "/") || contains(path, "\\") || contains(path, ":") || regex_match(path, "[\\x00-\\x1F\\x7F]") { return false }
+    size := utf8_size(path)
+    if contains(path,"/") == 0 { return size <= 255 && path != "." && path != ".." }
+    if size > 4096 { return false }
+    for part in split(path, "/") {
+        if part == "" || part == "." || part == ".." || utf8_size(part) > 255 { return false }
+    }
     return true
 }
 
@@ -22,15 +27,6 @@ func validate_paths(paths) {
         seen[path] = true
     }
     return ""
-}
-
-func safe_tree_file(root, relative) {
-    mut current := root
-    for part in split(relative, "/") {
-        current = current + "/" + part
-        if is_symlink(current) { return false }
-    }
-    return path_is_file(current)
 }
 
 export func materialize_review_package(manifest, output_root) {
@@ -60,15 +56,7 @@ export func materialize_review_package(manifest, output_root) {
     try {
         create_dir(output_root)
         for entry in entries {
-            target := output_root + "/" + entry["path"]
-            mut current := output_root
-            parts := split(entry["path"], "/")
-            for part in slice(parts, 0, len(parts) - 1) {
-                current = current + "/" + part
-                if is_symlink(current) { throw("package directory symlink is not allowed") }
-                create_dir(current)
-            }
-            write_file_atomic(target, entry["content"], false)
+            write_file_atomic_beneath(output_root,entry["path"],entry["content"],false)
             written = push(written, {"path": entry["path"], "bytes": utf8_size(entry["content"]), "sha256": sha256(entry["content"])})
         }
     } except error { delete_file(lock); return {"ok": false, "error": "package write failed: " + to_string(error), "root": output_root, "entries": written} }
@@ -98,12 +86,9 @@ export func checksum_manifest(entries, signing_key) {
 export func streaming_tree_hash(root, relative_paths, maximum_files) {
     if type(root) != "string" || !path_is_dir(root) || is_symlink(root) || type(maximum_files) != "int" || maximum_files < 1 || maximum_files > 100000 || type(relative_paths) != "array" || len(relative_paths) == 0 || len(relative_paths) > maximum_files { return {"ok": false, "error": "tree root or file-count bound is invalid"} }
     invalid := validate_paths(relative_paths); if invalid != "" { return {"ok": false, "error": invalid} }
-    mut entries := []; mut total := 0
+    entries := range(0,len(relative_paths)); mut total := 0; mut index := 0
     try {
         for relative in sort(relative_paths) {
-            if !safe_tree_file(root, relative) { return {"ok": false, "error": "tree entry is missing or unsafe"} }
-            path := root + "/" + relative; size := file_size(path)
-            if size > 67108864 || total + size > 1073741824 { return {"ok": false, "error": "tree exceeds 64 MiB per file or 1 GiB total"} }
             // The held no-follow file handle enforces bounds during the read too.
             // Count actual hashed bytes, not metadata sampled before opening.
             remaining := 1073741824 - total
@@ -113,9 +98,16 @@ export func streaming_tree_hash(root, relative_paths, maximum_files) {
             digest := sha256_file_beneath(root, relative, maximum)
             total = total + digest["bytes"]
             if total > 1073741824 { return {"ok": false, "error": "tree exceeds 64 MiB per file or 1 GiB total"} }
-            entries = push(entries, {"path": relative, "bytes": digest["bytes"], "sha256": digest["sha256"]})
+            entries[index] = {"path":relative,"bytes":digest["bytes"],"sha256":digest["sha256"]}
+            index = index + 1
         }
-    } except error { return {"ok": false, "error": "tree hash failed: " + to_string(error)} }
+    } except error {
+        detail := to_string(error)
+        if contains(detail,"sha256_file_beneath[size_limit_exceeded]:") == 1 {
+            return {"ok":false,"error":"tree exceeds 64 MiB per file or 1 GiB total"}
+        }
+        return {"ok":false,"error":"tree entry is missing or unsafe"}
+    }
     // These internally constructed rows contain only string keys and scalar values.
     // Kujo JSON sorts object keys; this is byte-equivalent to canonical_json here.
     manifest := manifest_receipt(to_json(entries), len(entries), "")

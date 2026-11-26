@@ -43,13 +43,13 @@ need conversion. No hosted service or sibling tool is required.
 ## Quick start
 
 ```bash
-galleypack init --json
-galleypack add --input fixtures/core.json --path article.md \
+demo_state="$(mktemp -d)"
+galleypack init --state "$demo_state" --json
+galleypack add --state "$demo_state" --input fixtures/core.json \
+  --path fixtures/core.json --id artifact-example \
   --actor production-editor --timestamp 2026-08-14T12:00:00Z --json
-galleypack freeze --input package.json --path manifest.json \
-  --actor production-editor --json
-galleypack validate --id package-example-v1 --json
-galleypack diff --id package-example-v1 --other-id package-example-v2 --json
+galleypack validate --state "$demo_state" --id artifact-example --json
+galleypack report --state "$demo_state" --json
 ```
 
 ## Commands
@@ -70,9 +70,10 @@ Common flags include `--state`, `--config`, `--input`, `--actor`, `--timestamp`,
 `--id`, `--other-id`, `--path`, `--type`, `--after`, `--limit`, `--output`,
 `--force`, `--dry-run`, and `--json`. Files are capped at 64 MiB in the core;
 records and inputs are capped at 1 MiB of UTF-8 bytes. Query pages inspect at most
-1,000 candidate records and retain at most 4 MiB of record text. Continue with
+1,000 candidate records and read at most 4 MiB of record text. Continue with
 `--after <next_after>` while `truncated` is true. Whole-state inspection fails
-explicitly when its bounds prevent a complete result.
+explicitly when its bounds prevent a complete result. Whole-state validation
+can hash up to 256 MiB of artifact data per run.
 
 State defaults to `.galleypack/`. Traversal, symlinks, secret-shaped fields,
 malformed JSON, schema-major mismatch, duplicate IDs, concurrent duplicate

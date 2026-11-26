@@ -10,7 +10,7 @@ export func writer_lock(state, id) {
 }
 // Keep the legacy no-replace sentinel so older cooperating writers cannot race us.
 export func owned_marker(path) {
-    return path_is_file(path) && !is_symlink(path) && file_size(path) == 22 && read_file(path) == "galleypack-journal-v1\n"
+    return path_is_file(path) && !is_symlink(path) && file_size(path) == 22 && read_file_beneath(dirname(path),basename(path),22) == "galleypack-journal-v1\n"
 }
 export func reserve_marker(path) {
     if owned_marker(path) { return true }
@@ -18,8 +18,9 @@ export func reserve_marker(path) {
     return true
 }
 export func event_path(state, record) { return join_path(join_path(state, "history"), substring(sha256(record["created_at"] + "\n" + record["id"]), 0, 32) + ".json") }
-export func event_text(record, text) {
-    return to_json_pretty({"schema_version":"1.0.0", "event":"record.created", "record_id":record["id"], "actor":record["actor"], "at":record["created_at"], "record_sha256":sha256(text)}) + "\n"
+export func event_text(record, text) { return event_text_digest(record,sha256(text)) }
+export func event_text_digest(record, checksum) {
+    return to_json_pretty({"schema_version":"1.0.0", "event":"record.created", "record_id":record["id"], "actor":record["actor"], "at":record["created_at"], "record_sha256":checksum}) + "\n"
 }
 
 func checked_publication(stage, path) {
@@ -40,14 +41,14 @@ export func sync_directory(dir) {
 export func durable_create(path, text) {
     if is_symlink(path) { throw("refusing symlink publication: " + path) }
     if file_exists(path) {
-        if !path_is_file(path) || file_size(path) > 2162688 || read_file(path) != text { throw("immutable publication conflict: " + path) }
+        if !path_is_file(path) || file_size(path) > 2162688 || read_bounded(path,2162688) != text { throw("immutable publication conflict: " + path) }
         // A previous process may have died after linking but before syncing the directory.
         sync_directory(dirname(path))
         return true
     }
     stage := path + ".stage"
     if is_symlink(stage) || (file_exists(stage) && !path_is_file(stage)) { throw("unsafe transaction staging path: " + stage) }
-    write_file_atomic(stage, text, true)
+    write_file_atomic_beneath(dirname(path),basename(stage),text,true)
     checked_publication(stage, path)
     return true
 }
@@ -55,7 +56,7 @@ export func durable_create(path, text) {
 export func read_bounded(path, maximum) {
     if is_symlink(path) || !path_is_file(path) { throw("expected a regular non-symlink file: " + path) }
     if file_size(path) > maximum { throw("file exceeds recovery byte limit: " + path) }
-    return read_file(path)
+    return read_file_beneath(dirname(path),basename(path),maximum)
 }
 
 export func decode_record(text, id) {

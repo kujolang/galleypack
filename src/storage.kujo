@@ -1,4 +1,4 @@
-from src.transactions import journal_dir, journal_path, writer_lock, writer_locks_dir, event_path, event_text, sync_directory, prepare_record, publish_record, publish_event, complete_record, pending_record, replay_record, read_prepared, read_bounded, decode_record, owned_marker, reserve_marker
+from src.transactions import journal_dir, journal_path, writer_lock, writer_locks_dir, event_path, event_text, event_text_digest, sync_directory, prepare_record, publish_record, publish_event, complete_record, pending_record, replay_record, read_prepared, read_bounded, decode_record, owned_marker, reserve_marker
 from src.common import get, parse_object, safe_id, utf8_size, is_symlink, require_storage_runtime
 
 func ensure_tree(path) {
@@ -39,7 +39,7 @@ export func inspect_state(state, metadata) {
     if file_exists(path) {
         if !path_is_file(path) { return {"ok": false, "code": "unsafe_state", "error": "metadata must be a regular file"} }
         if file_size(path) > 65536 { return {"ok": false, "code": "metadata_too_large", "error": "metadata exceeds 64 KiB"} }
-        parsed := parse_object(read_file(path), "state metadata"); if !parsed["ok"] { return parsed }
+        parsed := parse_object(read_file_beneath(state,"metadata.json",65536), "state metadata"); if !parsed["ok"] { return parsed }
         existing := parsed["value"]
         if get(existing, "tool", "") != get(metadata, "tool", "") || get(existing, "contract_version", "") != get(metadata, "contract_version", "") { return {"ok": false, "code": "incompatible_state", "error": "state metadata belongs to an incompatible tool or contract"} }
     }
@@ -58,7 +58,7 @@ export func initialize(state, metadata) {
         if !file_exists(path) { sync_directory(dirname(path_absolute(state))) }
     } except error { return {"ok":false,"code":"write_failed","error":"state directory durability could not be confirmed: " + to_string(error)} }
     if !file_exists(path) {
-        try { write_file_atomic(path, to_json_pretty(metadata) + "\n", false) } except error {
+        try { write_file_atomic_beneath(state,"metadata.json",to_json_pretty(metadata) + "\n",false) } except error {
             // A concurrent initializer may win; inspect once, without recursive retries.
             if !path_is_file(path) { return {"ok": false, "code": "write_failed", "error": "could not initialize state metadata"} }
             winner := inspect_state(state, metadata); if !winner["ok"] { return winner }
@@ -110,18 +110,26 @@ export func save_new(state, record) {
     return result
 }
 
-func read_record_file(state, id, checksum_required) {
+func read_record_file(state, id, checksum_required, remaining) {
     if !safe_id(id) { return {"ok": false, "code": "unsafe_id", "error": "unsafe record id"} }
     path := record_path(state, id)
     if !path_is_file(path) || is_symlink(path) {
         if pending_record(state,id) { return {"ok":false,"code":"recovery_required","error":"record has a pending transaction; run recover"} }
         return {"ok":false,"code":"not_found","error":"record not found: " + id}
     }
-    size := file_size(path)
+    mut size := file_size(path)
     if size > 1048576 { return {"ok": false, "code": "record_too_large", "error": "record exceeds 1 MiB"} }
-    contents := read_file(path); parsed := parse_object(contents, "record " + id); if !parsed["ok"] { return parsed }
-    if get(parsed["value"], "id", "") != id { return {"ok": false, "code": "id_mismatch", "error": "record id does not match filename"} }
-    if pending_record(state,id) { return {"ok":false,"code":"recovery_required","error":"record transaction is incomplete; run recover"} }
+    if size > remaining || remaining == 0 { return {"ok":false,"code":"page_budget","error":"record exceeds the remaining page byte budget"} }
+    mut contents := ""
+    try { contents = read_file_beneath(state,"records/" + id + ".json",to_int(max(1,size))) } except error {
+        return {"ok":false,"code":"record_read_failed","error":"record could not be read within its file bound","bytes":size}
+    }
+    size = utf8_size(contents)
+    if size > remaining { return {"ok":false,"code":"page_budget","error":"record exceeds the remaining page byte budget"} }
+    parsed := parse_object(contents, "record " + id)
+    if !parsed["ok"] { parsed["bytes"] = size; return parsed }
+    if get(parsed["value"], "id", "") != id { return {"ok":false,"code":"id_mismatch","error":"record id does not match filename","bytes":size} }
+    if pending_record(state,id) { return {"ok":false,"code":"recovery_required","error":"record transaction is incomplete; run recover","bytes":size} }
     result := {"ok": true, "value": parsed["value"], "bytes": size}
     if checksum_required { result["checksum"] = sha256(contents) }
     return result
@@ -130,12 +138,26 @@ func read_record_file(state, id, checksum_required) {
 export func load_record(state, id) {
     state_error := validate_state_path(state); if state_error != "" { return {"ok": false, "code": "unsafe_state", "error": state_error} }
     for dir in [records_dir(state),journal_dir(state)] { if is_symlink(dir) || (file_exists(dir) && !path_is_dir(dir)) { return {"ok":false,"code":"unsafe_state","error":"managed read paths must be regular directories"} } }
-    return read_record_file(state, id, true)
+    return read_record_file(state, id, true, 1048576)
 }
 
-export func list_records(state, kind, after, limit) {
+// An empty stem is a real directory position, distinct from "start".
+func cursor_stem(value) {
+    if value == "file:/" { return "" }
+    if type(value) != "string" || utf8_size(value) > 255 || contains(value,"/") == 1 || regex_match(value,"[\\x00]") { return null }
+    return value
+}
+
+export func valid_cursor(value) { return type(cursor_stem(value)) != "null" }
+
+func cursor_value(stem) {
+    if stem == "" { return "file:/" }
+    return stem
+}
+
+func list_records_impl(state, kind, after, limit, include_checksums) {
     mut records := []; mut warnings := []; mut truncated := false
-    mut scanned := 0; mut total_bytes := 0; mut next_after := after
+    mut scanned := 0; mut total_bytes := 0; mut next_after := after; mut checksums := {}
     state_error := validate_state_path(state)
     for managed in [records_dir(state),journal_dir(state)] {
         if is_symlink(managed) || (file_exists(managed) && !path_is_dir(managed)) { state_error = "managed read paths must be regular directories" }
@@ -151,23 +173,33 @@ export func list_records(state, kind, after, limit) {
     }
     dir := records_dir(state)
     if !path_is_dir(dir) { return {"records":records,"warnings":warnings,"truncated":false,"next_after":after} }
-    cursor := ""; if after != "" { cursor = after + ".json" }
+    stem := cursor_stem(after)
+    if type(stem) == "null" { return {"records":records,"warnings":[{"id":"","code":"unsafe_cursor","error":"invalid record cursor"}],"truncated":false,"next_after":after} }
+    cursor := ""; if after != "" { cursor = stem + ".json" }
     page := list_dir_page(dir,cursor,1000,".json"); truncated = page["truncated"]
     for name in page["entries"] {
         id := substring(name,0,len(name) - 5)
         if len(records) >= limit { truncated = true; break }
-        loaded := read_record_file(state,id,false)
+        loaded := read_record_file(state,id,include_checksums,4194304-total_bytes)
+        if get(loaded,"code","") == "page_budget" { truncated = true; break }
+        total_bytes = total_bytes + get(loaded,"bytes",0)
         if loaded["ok"] {
             record := loaded["value"]
             if kind == "" || get(record,"record_type","") == kind {
-                if total_bytes + loaded["bytes"] > 4194304 { truncated = true; break }
-                total_bytes = total_bytes + loaded["bytes"]; records = push(records,record)
+                records = push(records,record)
+                if include_checksums { checksums[id] = loaded["checksum"] }
             }
         } else { warnings = push(warnings,{"id":id,"code":loaded["code"],"error":loaded["error"]}) }
-        scanned = scanned + 1; next_after = id
+        scanned = scanned + 1
+        next_after = cursor_value(id)
     }
-    return {"records":records,"warnings":warnings,"truncated":truncated,"next_after":next_after,"scanned":scanned,"directory_entries_buffered":page["buffered_entries"],"directory_entries_examined":page["examined_entries"]}
+    result := {"records":records,"warnings":warnings,"truncated":truncated,"next_after":next_after,"scanned":scanned,"directory_entries_buffered":page["buffered_entries"],"directory_entries_examined":page["examined_entries"]}
+    if include_checksums { result["checksums"] = checksums }
+    return result
 }
+
+export func list_records(state, kind, after, limit) { return list_records_impl(state,kind,after,limit,false) }
+export func records_for_validation(state) { return list_records_impl(state,"","",1000,true) }
 
 func recovery_one(state, id, dry_run, force) {
     legacy := lock_path(state,id)
@@ -217,7 +249,7 @@ func recovery_page(state, after, limit) {
     for spec in [[records_dir(state),".json"],[journal_dir(state),".json"],[journal_dir(state),".json.stage"],[locks_dir(state),".lock"]] {
         dir := spec[0]; suffix := spec[1]
         if path_is_dir(dir) {
-            cursor := ""; if after != "" { cursor = after + suffix }
+            cursor := ""; if after != "" { cursor = cursor_stem(after) + suffix }
             page := list_dir_page(dir,cursor,limit + 1,suffix)
             buffered = buffered + page["buffered_entries"]
             if page["truncated"] { truncated = true }
@@ -234,7 +266,7 @@ export func recover(state, id, after, limit, dry_run, force) {
     if type(dry_run) != "bool" || type(force) != "bool" { return {"ok":false,"code":"invalid_recovery_options","error":"dry_run and force must be booleans"} }
     if id != "" && !safe_id(id) { return {"ok":false,"code":"unsafe_id","error":"unsafe recovery id"} }
     if type(limit) != "int" || limit < 1 || limit > 1000 { return {"ok":false,"code":"out_of_range","error":"recovery limit must be 1..1000"} }
-    if type(after) != "string" || len(after) > 255 || contains(after,"/") { return {"ok":false,"code":"unsafe_cursor","error":"recovery cursor must be a bounded filename stem"} }
+    if !valid_cursor(after) { return {"ok":false,"code":"unsafe_cursor","error":"recovery cursor must be a bounded filename stem"} }
     error := validate_state_path(state); if error != "" { return {"ok":false,"code":"unsafe_state","error":error} }
     if !path_is_dir(state) { return {"ok":true,"value":{"results":[],"truncated":false,"next_after":after,"dry_run":dry_run}} }
     for dir in [records_dir(state),history_dir(state),locks_dir(state),journal_dir(state),writer_locks_dir(state)] {
@@ -255,7 +287,7 @@ export func recover(state, id, after, limit, dry_run, force) {
             } except error { item = {"ok":false,"code":"recovery_conflict","error":to_string(error)} }
             if handle != 0 { file_unlock(handle) }
             if !item["ok"] { failed = true }
-            results = push(results,{"id":candidate,"result":item}); cursor = candidate
+            results = push(results,{"id":candidate,"result":item}); cursor = cursor_value(candidate)
         }
         result = {"ok":!failed,"value":{"results":results,"truncated":page["truncated"],"next_after":cursor,"dry_run":dry_run,"directory_entries_buffered":page["directory_entries_buffered"]}}
         if failed { result["code"] = "recovery_conflict"; result["error"] = "one or more transactions require inspection; existing evidence was preserved" }
@@ -263,12 +295,20 @@ export func recover(state, id, after, limit, dry_run, force) {
     return result
 }
 
-export func verify_history(state, record) {
+export func verify_history_digest(state, record, checksum) {
     try {
-        text := read_bounded(record_path(state,record["id"]),1048576)
         path := event_path(state,record)
         if !file_exists(path) && !is_symlink(path) { return {"ok":false,"code":"history_missing","error":"record has no creation event; run recover"} }
-        if read_bounded(path,2162688) != event_text(record,text) { return {"ok":false,"code":"history_conflict","error":"creation event does not match record bytes"} }
+        if read_file_beneath(state,"history/" + basename(path),2162688) != event_text_digest(record,checksum) {
+            return {"ok":false,"code":"history_conflict","error":"creation event does not match record bytes"}
+        }
         return {"ok":true}
     } except error { return {"ok":false,"code":"history_invalid","error":to_string(error)} }
+}
+
+export func verify_history(state, record) {
+    loaded := load_record(state,record["id"])
+    if !loaded["ok"] { return loaded }
+    if loaded["value"] != record { return {"ok":false,"code":"history_conflict","error":"record bytes changed before verification"} }
+    return verify_history_digest(state,record,loaded["checksum"])
 }
