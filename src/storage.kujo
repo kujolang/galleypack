@@ -1,4 +1,4 @@
-from src.transactions import journal_dir, journal_path, writer_lock, writer_locks_dir, event_path, event_text, event_text_digest, sync_directory, prepare_record, publish_record, publish_event, complete_record, pending_record, replay_record, read_prepared, read_bounded, decode_record, owned_marker, reserve_marker
+from src.transactions import journal_dir, journal_path, writer_lock, writer_locks_dir, event_path, event_text, event_text_digest, sync_directory, prepare_record, publish_record, complete_record, pending_record, replay_record, read_prepared, read_bounded, decode_record, owned_marker, reserve_marker, durable_create
 from src.common import get, parse_object, safe_id, utf8_size, is_symlink, require_storage_runtime
 
 func ensure_tree(path) {
@@ -83,11 +83,11 @@ func save_locked(state, record) {
     if is_symlink(path) { return {"ok":false,"code":"symlink_escape","error":"record symlinks are not allowed"} }
     event := event_path(state,record)
     if file_exists(event) || is_symlink(event) { return {"ok":false,"code":"history_conflict","error":"audit history event already exists"} }
-    prepare_record(state,record,serialized)
+    checksum := prepare_record(state,record,serialized)
     publish_record(state,record,serialized)
-    publish_event(state,record,serialized)
+    durable_create(event, event_text_digest(record,checksum))
     complete_record(state,id)
-    return {"ok":true,"value":{"path":path,"checksum":sha256(serialized)}}
+    return {"ok":true,"value":{"path":path,"checksum":checksum}}
 }
 
 export func save_new(state, record) {

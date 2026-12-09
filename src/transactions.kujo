@@ -70,16 +70,20 @@ export func decode_record(text, id) {
 
 export func prepare_record(state, record, text) {
     decode_record(text, record["id"])
-    journal := to_json_pretty({"schema_version":"1.0.0", "record_text":text, "record_sha256":sha256(text)}) + "\n"
+    checksum := sha256(text)
+    journal := to_json_pretty({"schema_version":"1.0.0", "record_text":text, "record_sha256":checksum}) + "\n"
     durable_create(journal_path(state, record["id"]), journal)
+    return checksum
 }
 
 export func read_prepared(state, id) {
     parsed := parse_object(read_bounded(journal_path(state, id), 2162688), "transaction journal")
     if !parsed["ok"] { throw(parsed["error"]) }
     journal := parsed["value"]; text := get(journal, "record_text", null)
-    if get(journal,"schema_version","") != "1.0.0" || type(text) != "string" || sha256(text) != get(journal,"record_sha256","") { throw("invalid transaction journal or checksum") }
-    return {"record":decode_record(text, id), "text":text}
+    if get(journal,"schema_version","") != "1.0.0" || type(text) != "string" { throw("invalid transaction journal or checksum") }
+    checksum := sha256(text)
+    if checksum != get(journal,"record_sha256","") { throw("invalid transaction journal or checksum") }
+    return {"record":decode_record(text, id), "text":text, "checksum":checksum}
 }
 
 export func publish_record(state, record, text) { durable_create(join_path(join_path(state,"records"),record["id"] + ".json"), text) }
@@ -105,7 +109,8 @@ export func pending_record(state, id) {
 export func replay_record(state, id) {
     prepared := read_prepared(state,id); record := prepared["record"]; text := prepared["text"]
     publish_record(state,record,text)
-    publish_event(state,record,text)
+    checksum := prepared["checksum"]
+    durable_create(event_path(state,record), event_text_digest(record,checksum))
     complete_record(state,id)
-    return {"path":join_path(join_path(state,"records"),id + ".json"),"checksum":sha256(text),"recovered":true}
+    return {"path":join_path(join_path(state,"records"),id + ".json"),"checksum":checksum,"recovered":true}
 }
