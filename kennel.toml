@@ -1,6 +1,6 @@
 [package]
 name = "galleypack"
-version = "0.2.0"
+version = "0.3.0"
 description = "Kujo-native versioned editorial packages, checksums, freeze, and drift verification"
 license = "MIT"
 authors = ["Kujolang <contact@kujolang.ai>"]

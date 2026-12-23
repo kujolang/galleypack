@@ -1,6 +1,6 @@
 # GalleyPack
 
-[![Version](https://img.shields.io/badge/version-0.2.0-black)](VERSION)
+[![Version](https://img.shields.io/badge/version-0.3.0-black)](VERSION)
 [![License](https://img.shields.io/badge/license-MIT-lightgrey)](LICENSE)
 [![built with Kujo](https://img.shields.io/badge/built%20with-Kujo-white.svg)](https://github.com/kujolang/kujo)
 [![CI](https://github.com/kujolang/galleypack/actions/workflows/validate.yml/badge.svg)](https://github.com/kujolang/galleypack/actions/workflows/validate.yml)
@@ -35,8 +35,7 @@ galleypack doctor --json
 ```
 
 Kujo 1.5.0 or a compatible later runtime is required.
-Use the tested runtime revision `cc2d7dbb59a8dc05f00d629e100932f56f4062f6`
-(or a compatible later build); the version string alone does not identify these APIs.
+CI verifies the official Kujo 1.11.0 release.
 Older runtimes must be upgraded before writing. Existing 0.1.0/0.2.0 records do not
 need conversion. No hosted service or sibling tool is required.
 
@@ -89,7 +88,7 @@ writes, unsafe overwrite, and artifact drift fail closed. See
 bash scripts/validate.sh
 ```
 
-CI builds a pinned Kujo runtime and runs the identical gate. The launcher uses
+CI installs a checksum-verified Kujo runtime and runs the identical gate. The launcher uses
 `KUJO_BIN`, then PATH, then a sibling Kujo release build. Optional review-tree,
 checksum, archive-plan, object-store and semantic helpers are imported from
 `src.hardening`; see their [contracts](docs/contracts.md).

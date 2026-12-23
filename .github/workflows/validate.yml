@@ -4,8 +4,6 @@ on:
   pull_request:
 permissions:
   contents: read
-env:
-  KUJO_COMMIT: cc2d7dbb59a8dc05f00d629e100932f56f4062f6
 jobs:
   kujo-native:
     runs-on: ubuntu-latest
@@ -14,22 +12,16 @@ jobs:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
         with:
           persist-credentials: false
-      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+      - name: Install checksum-verified Kujo
+        id: runtime
+        uses: kujolang/kujo/.github/actions/setup-kujo@82c79a67849d8b8c1ddf6998df3a64dea2c7aadc
         with:
-          repository: kujolang/kujo
-          ref: ${{ env.KUJO_COMMIT }}
-          path: .runtime/kujo
-          persist-credentials: false
-      - uses: dtolnay/rust-toolchain@6d653acede28d24f02e3cd41383119e8b1b35921
-        with:
-          toolchain: 1.96.0
-      - name: Build pinned Kujo runtime
-        run: cargo build --release --locked --no-default-features --manifest-path .runtime/kujo/Cargo.toml
+          version: v1.11.0
       - name: Validate
         env:
-          KUJO_BIN: ${{ github.workspace }}/.runtime/kujo/target/release/kujo
+          KUJO_BIN: ${{ steps.runtime.outputs.kujo-path }}
         run: bash scripts/validate.sh
       - name: Verify declared tree capacity
         env:
-          KUJO_BIN: ${{ github.workspace }}/.runtime/kujo/target/release/kujo
+          KUJO_BIN: ${{ steps.runtime.outputs.kujo-path }}
         run: '"$KUJO_BIN" run scripts/benchmark.kujo -- tree'

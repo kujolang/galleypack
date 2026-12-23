@@ -3,8 +3,8 @@
 Contract 1.0.0. GalleyPack owns Artifact, Artifact Manifest, Artifact Relationship,
 Claim Delta, Review Requirement, Review Index, Package Version and Drift Report.
 Records carry schema/tool/contract versions, stable IDs, actor, timestamp,
-provenance, command and payload. Record schema 1.0.0 and tool versions 0.1.0 and
-0.2.0 remain readable. Input payloads accept the existing 1.x schema-major
+provenance, command and payload. Record schema 1.0.0 and tool versions 0.1.0,
+0.2.0 and 0.3.0 remain readable. Input payloads accept the existing 1.x schema-major
 contract; safe unknown payload metadata is preserved. The JSON envelope is
 `ok/data/error/error_code/tool_version/contract_version`.
 
@@ -82,7 +82,7 @@ is POSIX; CI builds pinned Kujo source. Runtime primitives remain part of the
 trusted computing base.
 
 
-The tested runtime pin is `cc2d7dbb59a8dc05f00d629e100932f56f4062f6` (Kujo 1.5.0).
+The tested runtime pin is `82c79a67849d8b8c1ddf6998df3a64dea2c7aadc` (Kujo 1.11.0).
 Runtime builds predating the required native APIs are no longer supported; storage
 mutators resolve these capabilities before filesystem changes. This is an explicit
 runtime prerequisite change, not a record-format migration.
